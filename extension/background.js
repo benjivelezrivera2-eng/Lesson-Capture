@@ -209,7 +209,7 @@ async function retryExpiredDownload(download) {
   try {
     const tab = await chrome.tabs.get(download.sourceTabId);
     if (!tab?.id) return;
-    await startDirectDownload(tab.id);
+    await startDirectDownload(tab.id, download.title);
   } catch { /* User can click Capture again if the tab is gone. */ }
 }
 
