@@ -1034,7 +1034,9 @@ async function submitAudioJob(tab, audio, captureKey, authRetries = 0, captureNa
   return { active: true, status: download.status };
 }
 
-async function startAudioDownload(tab) {
+async function startAudioDownload(tab, captureName) {
+  const fileStem = userCaptureName(captureName);
+  if (!fileStem) throw new Error(NEED_CAPTURE_NAME);
   const audio = await currentPageAudio(tab.id, true);
   const captureKey = await audioCaptureKey(tab, audio);
   if (startingDirectDownloads.has(captureKey)) return { active: true, status: "already queued" };
@@ -1047,14 +1049,14 @@ async function startAudioDownload(tab) {
       throw new Error(`All ${MAX_CONCURRENT_DOWNLOADS} download slots are busy. Try again when one finishes.`);
     }
     await requireCollector();
-    return await submitAudioJob(tab, audio, captureKey, 0);
+    return await submitAudioJob(tab, audio, captureKey, 0, fileStem);
   } catch (error) {
     if (isAuthExpiredError(error.message) && !startingDirectDownloads.has(`${captureKey}#retry`)) {
       startingDirectDownloads.add(`${captureKey}#retry`);
       try {
         await delay(800);
         const again = await currentPageAudio(tab.id, true);
-        return await submitAudioJob(tab, again, captureKey, 1);
+        return await submitAudioJob(tab, again, captureKey, 1, fileStem);
       } catch (retryError) {
         authorizationFailures.set(captureKey, retryError.message || "The download could not start.");
         await saveDownloadState();
@@ -1101,7 +1103,8 @@ async function stopCurrentAudioDownload(tabId) {
   return { active: false, error: "No active download for this audio." };
 }
 
-async function startOtherSiteDownload(tab) {
+async function startOtherSiteDownload(tab, fileStem) {
+  if (!fileStem) throw new Error(NEED_CAPTURE_NAME);
   const video = await currentOtherSiteVideo(tab.id, true);
   const captureKey = await otherSiteCaptureKey(tab, video);
   const page = new URL(tab.url);
@@ -1114,16 +1117,15 @@ async function startOtherSiteDownload(tab) {
     if (directDownloadStates().length >= MAX_CONCURRENT_DOWNLOADS)
       throw new Error(`All ${MAX_CONCURRENT_DOWNLOADS} download slots are busy. Try again when one finishes.`);
     await requireCollector();
-    const names = await namesForMedia(tab, video);
     const response = await requireOk(await fetch(`${LOCAL_RECEIVER}/download`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: names.fileStem, lessonUrl: `${page.origin}${page.pathname}`,
+      body: JSON.stringify({ title: fileStem, lessonUrl: `${page.origin}${page.pathname}`,
         referer: `${page.origin}/`, jobKey: `${captureKey}#attempt=${Date.now()}-${crypto.randomUUID()}`,
         mediaUrl: video.mediaUrl }),
     }));
     const download = await response.json();
-    directDownloads.set(download.id, { id: download.id, lessonUrl: captureKey, title: names.fileStem,
-      displayTitle: names.display, durationSeconds: Number.isFinite(video.duration) ? video.duration : null,
+    directDownloads.set(download.id, { id: download.id, lessonUrl: captureKey, title: fileStem,
+      displayTitle: fileStem, durationSeconds: Number.isFinite(video.duration) ? video.duration : null,
       kind: "video",
       status: download.status, outputFile: download.outputFile, sourceTabId: tab.id, authRetries: 0 });
     authorizationFailures.delete(captureKey);
@@ -1136,16 +1138,15 @@ async function startOtherSiteDownload(tab) {
       try {
         await delay(800);
         const again = await currentOtherSiteVideo(tab.id, true);
-        const retryNames = await namesForMedia(tab, again);
         const response = await requireOk(await fetch(`${LOCAL_RECEIVER}/download`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: retryNames.fileStem, lessonUrl: `${page.origin}${page.pathname}`,
+          body: JSON.stringify({ title: fileStem, lessonUrl: `${page.origin}${page.pathname}`,
             referer: `${page.origin}/`, jobKey: `${captureKey}#attempt=${Date.now()}-${crypto.randomUUID()}`,
             mediaUrl: again.mediaUrl }),
         }));
         const download = await response.json();
-        directDownloads.set(download.id, { id: download.id, lessonUrl: captureKey, title: retryNames.fileStem,
-          displayTitle: retryNames.display, durationSeconds: Number.isFinite(again.duration) ? again.duration : null,
+        directDownloads.set(download.id, { id: download.id, lessonUrl: captureKey, title: fileStem,
+          displayTitle: fileStem, durationSeconds: Number.isFinite(again.duration) ? again.duration : null,
           kind: "video",
           status: download.status, outputFile: download.outputFile, sourceTabId: tab.id, authRetries: 1 });
         authorizationFailures.delete(captureKey);
@@ -1281,9 +1282,11 @@ async function readPageNaming(tabId) {
   }
 }
 
-async function startDirectDownload(tabId) {
+async function startDirectDownload(tabId, captureName) {
+  const fileStem = userCaptureName(captureName);
+  if (!fileStem) throw new Error(NEED_CAPTURE_NAME);
   const source = await chrome.tabs.get(tabId);
-  if (!isLessonTab(source.url)) return startOtherSiteDownload(source);
+  if (!isLessonTab(source.url)) return startOtherSiteDownload(source, fileStem);
   const video = await currentVideoForTab(tabId, true);
   const captureKey = `${source.url}#video=${video.videoId}`;
   const attemptKey = `${captureKey}#attempt=${Date.now()}`;
@@ -1295,19 +1298,9 @@ async function startDirectDownload(tabId) {
     if (isQueuedOrDownloading(captureKey)) return { active: true, status: "already queued" };
     authorizationFailures.delete(captureKey);
     const naming = await readPageNaming(tabId);
-    const names = captureNames({
-      tabTitle: naming.tabTitle || source.title || "",
-      ogTitle: naming.ogTitle || "",
-      h1: naming.h1 || "",
-      siteName: naming.siteName || "",
-      channel: naming.channel || "",
-      lessonTitle: naming.sidebarTitle || naming.lessonTitle || "",
-      sidebarTitle: naming.sidebarTitle || "",
-      site: naming.site || hostFromUrl(source.url),
-    });
     directDownloadQueue.push({
-      title: names.fileStem,
-      displayTitle: names.display,
+      title: fileStem,
+      displayTitle: fileStem,
       durationSeconds: naming.duration ?? null,
       kind: "video",
       lessonUrl: captureKey,
@@ -1731,11 +1724,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     startBackgroundCapture(message.tabId).then(sendResponse).catch((error) => sendResponse({ error: error.message })); return true;
   }
   if (message.type === "LESSON_DIRECT_DOWNLOAD_START") {
-    startDirectDownload(message.tabId).then(sendResponse).catch((error) => sendResponse({ error: error.message })); return true;
+    startDirectDownload(message.tabId, message.captureName)
+      .then(sendResponse).catch((error) => sendResponse({ error: error.message })); return true;
   }
   if (message.type === "LESSON_AUDIO_DOWNLOAD_START") {
     chrome.tabs.get(message.tabId)
-      .then((tab) => startAudioDownload(tab))
+      .then((tab) => startAudioDownload(tab, message.captureName))
       .then(sendResponse)
       .catch((error) => sendResponse({ error: error.message }));
     return true;

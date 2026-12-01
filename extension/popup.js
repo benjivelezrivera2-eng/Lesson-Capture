@@ -17,6 +17,7 @@ const historyCount = document.querySelector("#history-count");
 const historyEmpty = document.querySelector("#history-empty");
 const historyList = document.querySelector("#history");
 const clearHistory = document.querySelector("#clear-history");
+const captureNameInput = document.querySelector("#capture-name");
 const THEME_KEY = "lessonCaptureTheme";
 const MODE_KEY = "lessonCaptureMode";
 const HISTORY_KEY = { audio: "lessonCaptureHistoryAudio", video: "lessonCaptureHistoryVideo" };
@@ -159,6 +160,7 @@ function setStatus(message, kind) {
 
 function formatPanelError(error) {
   const text = String(error || "");
+  if (text.startsWith("Enter a capture name")) return text;
   if (text.startsWith("Audio not loaded yet")) return text;
   if (text.startsWith("Play a lesson to capture it")) return text;
   if (text.startsWith("That post isn't loaded anymore")) return text;
@@ -332,10 +334,16 @@ async function refresh() {
 }
 
 start.addEventListener("click", async () => {
+  const rawName = String(captureNameInput?.value || "").trim();
+  if (!rawName) {
+    setStatus("Enter a capture name before starting.", "failed");
+    captureNameInput?.focus();
+    return;
+  }
   const tab = await activeTab();
   const payload = captureMode === "audio"
-    ? { type: "LESSON_AUDIO_DOWNLOAD_START", tabId: tab.id }
-    : { type: "LESSON_DIRECT_DOWNLOAD_START", tabId: tab.id };
+    ? { type: "LESSON_AUDIO_DOWNLOAD_START", tabId: tab.id, captureName: rawName }
+    : { type: "LESSON_DIRECT_DOWNLOAD_START", tabId: tab.id, captureName: rawName };
   const result = await chrome.runtime.sendMessage(payload);
   if (result.error) {
     setStatus(formatPanelError(result.error), "failed");
