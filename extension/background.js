@@ -505,6 +505,14 @@ function clipName(value, max) {
   return text.slice(0, max).replace(/[. ]+$/g, "").trim() || "lesson";
 }
 
+function userCaptureName(value) {
+  const raw = String(value || "").replace(/\s+/g, " ").trim();
+  if (!raw) return "";
+  return clipName(raw, 90);
+}
+
+const NEED_CAPTURE_NAME = "Enter a capture name before starting.";
+
 // Runs inside the page via executeScript. Prefer the selected course-sidebar
 // lesson (and breadcrumb) over tab/host titles so Lesson Captures files match
 // the on-screen name instead of app.jointherealworld.com.
@@ -989,16 +997,11 @@ async function audioCaptureKey(tab, audio) {
   return `${page.origin}${page.pathname}#audio=${short}`;
 }
 
-async function submitAudioJob(tab, audio, captureKey, authRetries = 0) {
+async function submitAudioJob(tab, audio, captureKey, authRetries = 0, captureName = "") {
   const page = new URL(tab.url);
-  // The file is the lesson title only. The collector writes Title.mp3 and,
-  // when that name exists, Title (2).mp3. Never the tab title.
-  const title = audio?.fileStem || "";
-  if (!title || genericSite(title)) {
-    console.warn("[Lesson Capture] Selector failed: document.title. Refusing to save this audio as \"The Real World\".");
-    throw new Error("Could not read a lesson title from this post, so the file was not saved as The Real World.");
-  }
-  const displayTitle = audio.displayTitle || audio.label || audio.title || title;
+  const title = userCaptureName(captureName);
+  if (!title) throw new Error(NEED_CAPTURE_NAME);
+  const displayTitle = title;
   const response = await requireOk(await fetch(`${LOCAL_RECEIVER}/download`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({

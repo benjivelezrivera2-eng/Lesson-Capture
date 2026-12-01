@@ -141,6 +141,39 @@ h1 {
 
 .now-playing[hidden] { display: none; }
 
+.capture-name-field {
+  display: block;
+  margin: 0 0 12px;
+}
+
+.capture-name-label {
+  display: block;
+  margin: 0 0 6px;
+  font: 600 12px/1.2 Outfit, "Segoe UI", sans-serif;
+  color: var(--muted);
+}
+
+.capture-name-field input {
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font: 400 13.5px/1.3 "Source Sans 3", "Segoe UI", sans-serif;
+  box-shadow: var(--shadow);
+}
+
+.capture-name-field input::placeholder {
+  color: var(--muted);
+}
+
+.capture-name-field input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 p { margin: 0 0 10px; }
 #status {
   min-height: 40px;
