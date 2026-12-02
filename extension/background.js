@@ -1,6 +1,8 @@
 import { pickDisplayedVideo } from "./frame-video.mjs";
 
-const COURSE_HOST = "app.jointherealworld.com";
+// World Alpha is the live course host. Keep the old Real World host so existing
+// bookmarks and leftover pages still unlock the lesson capture path.
+const COURSE_HOSTS = new Set(["alpha.therealworld.ag", "app.jointherealworld.com"]);
 const LOCAL_RECEIVER = "http://127.0.0.1:8766";
 // Five is a practical batch size: it removes babysitting while avoiding the
 // bandwidth and memory failures that an unlimited number of players invites.
@@ -32,7 +34,7 @@ const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, mil
 const isLessonTab = (url) => {
   try {
     const parsed = new URL(url);
-    return parsed.hostname === COURSE_HOST && parsed.pathname.startsWith("/learning/");
+    return COURSE_HOSTS.has(parsed.hostname) && parsed.pathname.startsWith("/learning/");
   } catch { return false; }
 };
 
@@ -238,9 +240,12 @@ function progressLabel(download) {
 function recentJobStates() {
   const jobs = [...directDownloads.values()];
   const active = jobs.filter((download) => download.status === "downloading");
+  // Keep enough finished jobs for the side panel to record archive rows.
+  // The old slice(-8) dropped older in-flight captures that finished after
+  // eight newer jobs had already completed, so "Saved" never became a list row.
   const recent = jobs
     .filter((download) => download.status === "complete" || download.status === "failed" || download.status === "cancelled")
-    .slice(-8)
+    .slice(-50)
     .reverse();
   return [...active, ...recent];
 }
@@ -1425,12 +1430,49 @@ async function refreshDirectDownloadForLesson(lessonUrl) {
 
 async function revealDownload(id, outputFile) {
   await requireCollector();
-  await requireOk(await fetch(`${LOCAL_RECEIVER}/reveal`, {
+  // Send the archive row path first. requireOk's generic "rejected the capture"
+  // message hid the real "finished file not found" from a stale Downloads[id].
+  const response = await fetch(`${LOCAL_RECEIVER}/reveal`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: id || "", outputFile: outputFile || "" }),
-  }));
-  return { ok: true };
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || `Could not open folder (${response.status})`);
+  return { ok: true, outputFile: body.outputFile || outputFile };
+}
+
+async function renameDownload(id, outputFile, title) {
+  const nextTitle = userCaptureName(title);
+  if (!nextTitle) throw new Error("Enter a name before renaming.");
+  await requireCollector();
+  // Always send the archive row's outputFile. Looking up by id alone can miss
+  // after a collector restart and returns "finished file not found".
+  const response = await fetch(`${LOCAL_RECEIVER}/rename`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: id || "", outputFile: outputFile || "", title: nextTitle }),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || `Rename failed (${response.status})`);
+  const download = id ? directDownloads.get(id) : null;
+  if (download) {
+    download.outputFile = body.outputFile || download.outputFile;
+    download.title = body.title || nextTitle;
+    download.displayTitle = body.title || nextTitle;
+    await saveDownloadState();
+  } else if (outputFile) {
+    for (const entry of directDownloads.values()) {
+      if (entry.outputFile === outputFile) {
+        entry.outputFile = body.outputFile || entry.outputFile;
+        entry.title = body.title || nextTitle;
+        entry.displayTitle = body.title || nextTitle;
+        await saveDownloadState();
+        break;
+      }
+    }
+  }
+  return { ok: true, title: body.title || nextTitle, outputFile: body.outputFile || outputFile };
 }
 
 async function cancelDirectDownload(id) {
@@ -1588,7 +1630,7 @@ async function armStartAtZero(tabId) {
 
 async function startCapture(tabId) {
   const tab = await chrome.tabs.get(tabId);
-  if (!isLessonTab(tab.url)) throw new Error("Open a Real World lesson before starting capture.");
+  if (!isLessonTab(tab.url)) throw new Error("Open a World Alpha lesson before starting capture.");
   if (captures.has(tabId)) return captures.get(tabId).publicState;
   if (activeCaptureForLesson(tab.url)) throw new Error("This lesson is already being captured in the background.");
   const capture = newCapture(tabId, tab.title || "Untitled lesson", tab.url);
@@ -1610,7 +1652,7 @@ function newCapture(tabId, title, lessonUrl) {
 
 async function startBackgroundCapture(sourceTabId) {
   const source = await chrome.tabs.get(sourceTabId);
-  if (!isLessonTab(source.url)) throw new Error("Open a Real World lesson before starting capture.");
+  if (!isLessonTab(source.url)) throw new Error("Open a World Alpha lesson before starting capture.");
   const existing = activeCaptureForLesson(source.url);
   if (existing) return captureState(existing);
   if (startingLessons.has(source.url)) {
@@ -1805,6 +1847,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === "LESSON_REVEAL_DOWNLOAD") {
     revealDownload(message.id, message.outputFile).then(sendResponse).catch((error) => sendResponse({ error: error.message }));
+    return true;
+  }
+  if (message.type === "LESSON_RENAME_DOWNLOAD") {
+    renameDownload(message.id, message.outputFile, message.title)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ error: error.message }));
     return true;
   }
 });
