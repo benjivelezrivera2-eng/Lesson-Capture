@@ -12,6 +12,7 @@
 !/extension/background.js
 !/extension/content.js
 !/extension/frame-video.mjs
+!/extension/history-list.mjs
 !/extension/lesson-title.js
 !/extension/title-above-player.js
 !/extension/manifest.json

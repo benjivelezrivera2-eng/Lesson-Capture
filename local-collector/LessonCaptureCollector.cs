@@ -143,6 +143,11 @@ public static class LessonCaptureCollector
                 RevealDownload(context);
                 return;
             }
+            if (context.Request.HttpMethod == "POST" && path == "/rename")
+            {
+                RenameDownload(context);
+                return;
+            }
             if (context.Request.HttpMethod == "POST" && path == "/segment")
             {
                 SaveSegment(context);
@@ -200,7 +205,7 @@ public static class LessonCaptureCollector
             Respond(context, HttpStatusCode.BadRequest, new { error = "An accessible public HTTPS MP4 or HLS URL is required." });
             return;
         }
-        var referer = Text(payload, "referer", "https://app.jointherealworld.com/");
+        var referer = Text(payload, "referer", "https://alpha.therealworld.ag/");
         Uri page;
         if (!Uri.TryCreate(referer, UriKind.Absolute, out page) || page.Scheme != "https" || !IsPublicHost(page.Host))
         {
@@ -324,16 +329,36 @@ public static class LessonCaptureCollector
         var payload = ReadJson(context.Request);
         var id = Text(payload, "id", "");
         DownloadSession download;
-        string target = null;
+        var requested = Text(payload, "outputFile", "");
+        string fromId = null;
         if (!string.IsNullOrEmpty(id) && Downloads.TryGetValue(id, out download))
-            target = download.OutputFile;
-        if (string.IsNullOrEmpty(target)) target = Text(payload, "outputFile", "");
-        if (string.IsNullOrEmpty(target) || !File.Exists(target))
+            fromId = download.OutputFile;
+
+        // Prefer the archive row path (same fix as /rename). Fall back to the
+        // in-memory download path only when the row path is missing on disk.
+        string full = null;
+        foreach (var candidate in new[] { requested, fromId })
+        {
+            if (string.IsNullOrEmpty(candidate)) continue;
+            try
+            {
+                var path = Path.GetFullPath(candidate);
+                if (File.Exists(path))
+                {
+                    full = path;
+                    break;
+                }
+            }
+            catch
+            {
+                // Ignore malformed paths and try the next candidate.
+            }
+        }
+        if (string.IsNullOrEmpty(full))
         {
             Respond(context, HttpStatusCode.NotFound, new { error = "finished file not found" });
             return;
         }
-        var full = Path.GetFullPath(target);
         var root = Path.GetFullPath(FinishedVideoRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
         {
@@ -346,6 +371,75 @@ public static class LessonCaptureCollector
             UseShellExecute = true
         });
         Respond(context, HttpStatusCode.OK, new { ok = true, outputFile = full });
+    }
+
+    private static void RenameDownload(HttpListenerContext context)
+    {
+        var payload = ReadJson(context.Request);
+        var id = Text(payload, "id", "");
+        var title = Text(payload, "title", "");
+        DownloadSession download;
+        // Prefer the path the side panel stored for this archive row. An in-memory
+        // Downloads[id] path can be stale after collector restarts or remux moves.
+        string source = Text(payload, "outputFile", "");
+        if (string.IsNullOrEmpty(source) && !string.IsNullOrEmpty(id) && Downloads.TryGetValue(id, out download))
+            source = download.OutputFile;
+        if (string.IsNullOrEmpty(source))
+        {
+            Respond(context, HttpStatusCode.BadRequest, new { error = "outputFile is required" });
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            Respond(context, HttpStatusCode.BadRequest, new { error = "title is required" });
+            return;
+        }
+        var full = Path.GetFullPath(source);
+        var root = Path.GetFullPath(FinishedVideoRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+        {
+            Respond(context, HttpStatusCode.Forbidden, new { error = "file is outside Lesson Captures" });
+            return;
+        }
+        if (!File.Exists(full))
+        {
+            Respond(context, HttpStatusCode.NotFound, new { error = "finished file not found" });
+            return;
+        }
+        var extension = Path.GetExtension(full);
+        if (string.IsNullOrWhiteSpace(extension)) extension = ".mp4";
+        var displayTitle = CleanTitleStem(SafeName(title));
+        if (string.IsNullOrWhiteSpace(displayTitle)) displayTitle = "lesson";
+        string destination;
+        lock (OutputNameLock)
+        {
+            var stem = FitStemToMaxPath(displayTitle, extension);
+            destination = Path.GetFullPath(Path.Combine(FinishedVideoRoot, stem + extension));
+            if (string.Equals(full, destination, StringComparison.OrdinalIgnoreCase))
+            {
+                Respond(context, HttpStatusCode.OK, new { ok = true, title = displayTitle, outputFile = full });
+                return;
+            }
+            if (File.Exists(destination) || File.Exists(destination + ".partial.mp4") || File.Exists(destination + ".partial.mp3"))
+            {
+                Respond(context, HttpStatusCode.Conflict, new { error = "A file with that name already exists" });
+                return;
+            }
+            File.Move(full, destination);
+            foreach (var entry in Downloads.Values)
+            {
+                if (string.Equals(entry.OutputFile, full, StringComparison.OrdinalIgnoreCase))
+                {
+                    entry.OutputFile = destination;
+                    entry.Title = displayTitle;
+                }
+            }
+        }
+        Respond(context, HttpStatusCode.OK, new {
+            ok = true,
+            title = displayTitle,
+            outputFile = destination
+        });
     }
 
     private static void DownloadManifest(DownloadSession download, string mediaUrl, string referer)
@@ -395,7 +489,10 @@ public static class LessonCaptureCollector
             download.Phase = "verifying";
             if (!File.Exists(stagingOutput) || new FileInfo(stagingOutput).Length == 0)
                 throw new InvalidOperationException("ffmpeg did not produce an MP4");
-            VerifyMp4(stagingOutput);
+            download.Phase = "remuxing";
+            EnsurePlayableMp4(stagingOutput);
+            download.Phase = "verifying";
+            VerifyPlayableMp4(stagingOutput);
             ThrowIfCancelled(download);
             if (File.Exists(download.OutputFile)) throw new IOException("A finished MP4 already exists at " + download.OutputFile);
             File.Move(stagingOutput, download.OutputFile);
@@ -621,6 +718,8 @@ public static class LessonCaptureCollector
                 RunFfmpeg(videoTrack, audioTrack, stagingOutput);
                 if (!File.Exists(stagingOutput) || new FileInfo(stagingOutput).Length == 0)
                     throw new InvalidOperationException("ffmpeg did not produce an MP4");
+                EnsurePlayableMp4(stagingOutput);
+                VerifyPlayableMp4(stagingOutput);
                 if (File.Exists(output)) throw new IOException("A finished MP4 already exists at " + output);
                 File.Move(stagingOutput, output);
             }
@@ -771,21 +870,129 @@ public static class LessonCaptureCollector
 
     private static void VerifyMp4(string output)
     {
-        if (!File.Exists(FfprobePath)) throw new InvalidOperationException("ffprobe was not found");
+        VerifyPlayableMp4(output);
+    }
+
+    // Repack into a normal MP4. If copy leaves an awkward codec (for example
+    // MPEG-4 Part 2 / "MP4V"), rebuild with H.264 + AAC so Windows players open it.
+    private static void EnsurePlayableMp4(string output)
+    {
+        if (!File.Exists(FfmpegPath)) throw new FileNotFoundException("ffmpeg was not found", FfmpegPath);
+        var remuxed = output + ".faststart.mp4";
+        var encoded = output + ".h264.mp4";
+        try
+        {
+            try
+            {
+                RunFfmpegArgs("-nostdin -y -v error -i " + Quote(output) + " -map 0 -c copy -movflags +faststart " + Quote(remuxed));
+                if (File.Exists(remuxed) && new FileInfo(remuxed).Length > 0 && IsPlayableMp4(remuxed))
+                {
+                    ReplaceFile(remuxed, output);
+                    return;
+                }
+            }
+            catch
+            {
+                // Copy-remux can fail on odd bitstreams; fall through to a rebuild.
+            }
+            DeleteIfExists(remuxed);
+            RunFfmpegArgs("-nostdin -y -v error -i " + Quote(output) +
+                " -map 0:v:0 -map 0:a:0? -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart " + Quote(encoded));
+            if (!File.Exists(encoded) || new FileInfo(encoded).Length == 0)
+                throw new InvalidOperationException("ffmpeg did not produce a playable MP4");
+            if (!IsPlayableMp4(encoded))
+                throw new InvalidOperationException("The output is not a playable MP4");
+            ReplaceFile(encoded, output);
+        }
+        finally
+        {
+            DeleteIfExists(remuxed);
+            DeleteIfExists(encoded);
+        }
+    }
+
+    private static void ReplaceFile(string source, string destination)
+    {
+        if (File.Exists(destination)) File.Delete(destination);
+        File.Move(source, destination);
+    }
+
+    private static void RunFfmpegArgs(string arguments)
+    {
+        if (!File.Exists(FfmpegPath)) throw new FileNotFoundException("ffmpeg was not found", FfmpegPath);
+        var start = new ProcessStartInfo {
+            FileName = FfmpegPath,
+            Arguments = arguments,
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        using (var process = Process.Start(start))
+        {
+            var errors = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            if (process.ExitCode != 0) throw new InvalidOperationException(errors.Trim());
+        }
+    }
+
+    private static bool IsPlayableMp4(string output)
+    {
+        if (!File.Exists(FfprobePath) || !File.Exists(output) || new FileInfo(output).Length == 0) return false;
         var start = new ProcessStartInfo {
             FileName = FfprobePath,
-            Arguments = "-v error -show_entries stream=codec_type -of csv=p=0 " + Quote(output),
+            Arguments = "-v error -show_entries format=format_name:stream=codec_type,codec_name -of default=noprint_wrappers=1:nokey=0 " + Quote(output),
             UseShellExecute = false, RedirectStandardOutput = true,
             RedirectStandardError = true, CreateNoWindow = true
         };
         using (var process = Process.Start(start))
         {
-            var streams = process.StandardOutput.ReadToEnd();
+            var probe = process.StandardOutput.ReadToEnd();
             process.StandardError.ReadToEnd();
             process.WaitForExit();
-            if (process.ExitCode != 0 || !streams.Contains("video"))
-                throw new InvalidOperationException("The output has no playable video stream");
+            if (process.ExitCode != 0) return false;
+            if (probe.IndexOf("codec_type=video", StringComparison.OrdinalIgnoreCase) < 0) return false;
+            var format = "";
+            var formatMatch = Regex.Match(probe, @"format_name=([^\r\n]+)", RegexOptions.IgnoreCase);
+            if (formatMatch.Success) format = formatMatch.Groups[1].Value.ToLowerInvariant();
+            if (format.Length > 0 && format.IndexOf("mp4", StringComparison.Ordinal) < 0 &&
+                format.IndexOf("mov", StringComparison.Ordinal) < 0 &&
+                format.IndexOf("isom", StringComparison.Ordinal) < 0)
+                return false;
+            // Reject MPEG-4 Part 2 / "mp4v" and other awkward video codecs Windows often will not play.
+            foreach (Match match in Regex.Matches(probe, @"codec_type=video\s+codec_name=([^\r\n]+)", RegexOptions.IgnoreCase))
+            {
+                var codec = match.Groups[1].Value.Trim().ToLowerInvariant();
+                if (codec == "mpeg4" || codec == "msmpeg4v2" || codec == "msmpeg4v3" || codec == "mpeg1video" || codec == "mpeg2video")
+                    return false;
+            }
+            // Also catch probe layouts where codec_name appears before codec_type.
+            var videoCodec = "";
+            var lines = probe.Replace("\r\n", "\n").Split('\n');
+            string pendingCodec = null;
+            foreach (var raw in lines)
+            {
+                var line = raw.Trim();
+                if (line.StartsWith("codec_name=", StringComparison.OrdinalIgnoreCase))
+                    pendingCodec = line.Substring("codec_name=".Length).Trim().ToLowerInvariant();
+                else if (line.StartsWith("codec_type=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (line.EndsWith("video", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(pendingCodec))
+                        videoCodec = pendingCodec;
+                    pendingCodec = null;
+                }
+            }
+            if (videoCodec == "mpeg4" || videoCodec == "msmpeg4v2" || videoCodec == "msmpeg4v3" ||
+                videoCodec == "mpeg1video" || videoCodec == "mpeg2video")
+                return false;
+            return true;
         }
+    }
+
+    private static void VerifyPlayableMp4(string output)
+    {
+        if (!File.Exists(FfprobePath)) throw new InvalidOperationException("ffprobe was not found");
+        if (!IsPlayableMp4(output))
+            throw new InvalidOperationException("The output is not a playable MP4");
     }
 
     private static void VerifyAudio(string output, double? expectedDurationSeconds)
@@ -1018,9 +1225,9 @@ public static class LessonCaptureCollector
     private static void RemuxLocalTracks(string videoTrack, string audioTrack, string output)
     {
         var args = string.IsNullOrEmpty(audioTrack)
-            ? "-nostdin -y -v error -i " + Quote(videoTrack) + " -c copy " + Quote(output)
+            ? "-nostdin -y -v error -i " + Quote(videoTrack) + " -c copy -movflags +faststart " + Quote(output)
             : "-nostdin -y -v error -i " + Quote(videoTrack) + " -i " + Quote(audioTrack) +
-              " -map 0:v:0 -map 1:a:0 -c copy " + Quote(output);
+              " -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart " + Quote(output);
         var start = new ProcessStartInfo {
             FileName = FfmpegPath,
             Arguments = args,
@@ -1166,7 +1373,7 @@ public static class LessonCaptureCollector
             FileName = FfmpegPath,
             Arguments = "-nostdin -y -v error -referer " + Quote(referer) +
                 " -user_agent " + Quote("Mozilla/5.0") + " -i " + Quote(mediaUrl) +
-                " -c copy " + Quote(output),
+                " -c copy -movflags +faststart " + Quote(output),
             UseShellExecute = false,
             RedirectStandardError = true,
             CreateNoWindow = true

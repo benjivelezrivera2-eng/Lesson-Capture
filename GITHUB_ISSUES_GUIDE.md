@@ -5,12 +5,16 @@ Repo: [benjivelezrivera2-eng/Lesson-Capture](https://github.com/benjivelezrivera
 Follow this on every task. Benji confirms the issue before any code is written.
 
 ## Prime rule
-No code until a GitHub Issue exists for the work. Plan the issue first, then build.
+No code until a GitHub Issue exists for the work. After the issue exists, write the plan file in `implementation plan/`. No code until that file exists and Benji says yes.
+
+The order is fixed: branch (optional), issue, plan, implement, test, review, tweak.
 
 ## Before you start
-1. List open issues: `gh issue list`.
+1. List open issues: `gh issue list --repo benjivelezrivera2-eng/Lesson-Capture` (or GitHub MCP `list_issues`).
 2. Pick the issue this chat will work on, or draft a new one if none fits.
-3. Confirm that choice with Benji. Wait for a yes before writing code.
+3. Confirm that choice with Benji.
+4. Write `implementation plan/<order>-<number>-<slug>.md` (see `implementation plan/implementation-guide.md`).
+5. Wait for a yes before writing code.
 
 ## Issue format
 - **Title:** specific and clear.

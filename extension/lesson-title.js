@@ -1,6 +1,6 @@
-// Lesson titles for The Real World audio posts.
+// Lesson titles for World Alpha / Real World audio posts.
 //
-// Verified live on app.jointherealworld.com (AI Automation, daily-lessons):
+// Verified live on the course learning hosts (AI Automation, daily-lessons):
 //   message wrapper  div.chat-message[data-message-id]  (id equals the message id)
 //   quoted preview   [data-embed-message="true"]        excluded
 //   bubble           section[data-message-id-content]

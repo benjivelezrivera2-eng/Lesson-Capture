@@ -13,7 +13,10 @@
   "background": { "service_worker": "background.js", "type": "module" },
   "content_scripts": [
     {
-      "matches": ["https://app.jointherealworld.com/*"],
+      "matches": [
+        "https://alpha.therealworld.ag/*",
+        "https://app.jointherealworld.com/*"
+      ],
       "js": ["lesson-title.js", "content.js"],
       "run_at": "document_idle"
     }
